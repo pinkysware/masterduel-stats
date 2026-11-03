@@ -908,6 +908,78 @@ class AutoAdoptTest(unittest.TestCase):
         self.assertIsNotNone(got)
 
 
+@unittest.skipUnless(HAVE_QT, '没装 PySide6')
+class AutoAdoptRowSyncTest(unittest.TestCase):
+    """★ 2026-11-03 用户实报：「先显示对局标未知卡组，然后过一段时间才显示对手卡组」。
+
+    起因是 `_attach_suggestions` 里的**写入顺序**：`rows` 是**写库之前**从库里
+    读出来的快照（`opp_known=False`、`opp_deck=''`），自动入库成功后如果直接
+    `continue`，这一行就保持未标注态被画成「未知卡组」（琥珀 `!` + 占位图），
+    要等下一拍（≈2s）重新读库才变正常。
+
+    用户能同时看到两套矛盾状态：**卡组选择器现算候选 → 第一项正确**，
+    而悬浮窗那格还是「未知卡组」—— 因为选择器不读这行快照。
+
+    修法：写库成功后**就地更新这一个 row dict**（它正是交给
+    `win.set_snapshot(snap)` 的那份对象），同一帧就显示卡组名。
+    """
+
+    def _app(self, adopted=True):
+        a = app_mod.MasterDuelUiApp.__new__(app_mod.MasterDuelUiApp)
+        a._sug_cache = {}
+        a._demo = False
+        a.storage = mock.Mock()
+        a._guess_index = {'Predaplant': {'tier': 2, 'cards': {}}}
+        a._guess_groups = {}
+        cand = {'name': 'Predaplant', 'hits': 3, 'confidence': 1.0,
+                'bayes': 0.0}
+        a.guess_for = lambda row: [cand] if adopted else []
+        return a
+
+    def test_row_updated_in_same_tick_after_auto_adopt(self):
+        """自动入库成功 → **同一批 rows 对象**立刻变成已标注态。"""
+        a = self._app()
+        rows = [{'match_id': 'm1', 'opp_known': False, 'opp_deck': '',
+                 'opp_revealed_ids': [1, 2, 3]}]
+        with mock.patch.object(app_mod.ui_actions, 'mark_meta_deck',
+                               return_value=(True, '')) as md, \
+                mock.patch.object(app_mod.MasterDuelUiApp, '_deck_images',
+                                  return_value=mock.Mock(
+                                      resolve=lambda n: 'img.png')):
+            a._attach_suggestions(rows)
+        md.assert_called_once()
+        self.assertTrue(rows[0]['opp_known'], '同一帧就要标成已标注')
+        self.assertEqual(rows[0]['opp_deck'], 'Predaplant')
+        self.assertEqual(rows[0]['opp_deck_img'], 'img.png',
+                         '同帧要有卡图，否则那一格还是空占位')
+        self.assertNotIn('suggest_name', rows[0],
+                         '已入库的行不该再挂建议态')
+
+    def test_row_untouched_when_write_fails(self):
+        """写库失败 → 不能假装已标注（退回建议态，让用户手点）。"""
+        a = self._app()
+        rows = [{'match_id': 'm1', 'opp_known': False, 'opp_deck': '',
+                 'opp_revealed_ids': [1, 2, 3]}]
+        with mock.patch.object(app_mod.ui_actions, 'mark_meta_deck',
+                               return_value=(False, '写入失败')), \
+                mock.patch.object(app_mod.MasterDuelUiApp, '_deck_images',
+                                  return_value=mock.Mock(
+                                      resolve=lambda n: 'img.png')):
+            a._attach_suggestions(rows)
+        self.assertFalse(rows[0]['opp_known'], '写失败不许标成已标注')
+        self.assertEqual(rows[0].get('suggest_name'), 'Predaplant',
+                         '写失败要退回建议态，供用户点一下确认')
+
+    def test_no_candidate_leaves_row_unknown(self):
+        """没候选 → 保持未标注（正常显示「未知卡组」，不是 bug）。"""
+        a = self._app(adopted=False)
+        rows = [{'match_id': 'm1', 'opp_known': False, 'opp_deck': '',
+                 'opp_revealed_ids': [1, 2, 3]}]
+        a._attach_suggestions(rows)
+        self.assertFalse(rows[0]['opp_known'])
+        self.assertNotIn('suggest_name', rows[0])
+
+
 class SuggestConfidenceGateTest(unittest.TestCase):
     """★ 2026-10-24 用户拍板：低置信建议不显示（老实「未知卡组」）。
 

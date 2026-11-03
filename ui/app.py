@@ -970,14 +970,31 @@ class MasterDuelUiApp(object):
             if auto is not None:
                 try:
                     from core import ui_actions
+                    disp_auto = deck_display(auto, lang) or auto.get('name')
                     ok, _msg = ui_actions.mark_meta_deck(
                         self.storage, row.get('match_id'), auto,
-                        disp=deck_display(auto, lang) or auto.get('name'),
+                        disp=disp_auto,
                         note='auto:conf=%.2f' % float(auto['confidence']))
                     if ok:
                         print('[auto-adopt] %s -> %s (conf=%.2f, hits=%s)'
                               % (row.get('match_id'), auto.get('name'),
                                  float(auto['confidence']), auto.get('hits')))
+                        #: ★ 2026-11-03 用户实报「先显示未知卡组，过一会儿才变成
+                        #:   对手卡组」—— 那「一会儿」就是下一拍刷新。
+                        #:   原因：`rows` 是**写库之前**从库里读出来的，`opp_known`
+                        #:   还是 False、`opp_deck` 还是空。先前这里直接 `continue`，
+                        #:   这行就在**同一拍**被画成「未知卡组」（琥珀 `!` + 占位）。
+                        #:   而卡组选择器是现算候选的，所以点开时第一项已经是对的 ——
+                        #:   这就是用户看到的「选择器有、悬浮窗没有」。
+                        #:   写库成功后把这一行**就地更新**成已标注态，同一拍就显示。
+                        row['opp_known'] = True
+                        row['opp_deck'] = disp_auto
+                        row['opp_deck_img'] = self._deck_images().resolve(
+                            auto.get('name'))
+                        #: 清掉可能残留的建议态（上一拍挂过就还在 dict 里）
+                        row.pop('suggest_deck', None)
+                        row.pop('suggest_name', None)
+                        row.pop('suggest_img', None)
                         continue                  # 已入库：这拍不挂建议
                 except Exception as _e:                     # noqa: BLE001
                     print('[auto-adopt] 失败（退回显示建议）：%r' % (_e,))

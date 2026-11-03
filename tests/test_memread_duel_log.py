@@ -22,14 +22,16 @@ import struct
 import unittest
 
 from core.memread.duel_log import (
-    ACTION_KIND_NAMES, CARD_NAME_SIZE, ENTRY_SIZE, MULTI_HEADER_SIZE,
-    OFF_DATAC, OFF_DATAR, PHASE_NAMES, PHASE_SIZE, TURN_SIZE, ZONE_DECK,
+    ACTION_KIND_NAMES, CARD_NAME_SIZE, ENTRY_SIZE, ENTRY_SIZE_V2, LAYOUTS,
+    MULTI_HEADER_SIZE, OFF_DATAC, OFF_DATAR, OFF_DATAR_V2, OFF_DATAC_V2,
+    PHASE_NAMES, PHASE_SIZE, TURN_SIZE, ZONE_DECK,
     ZONE_EXTRA, ZONE_FIELD_MAX, ZONE_HAND, ActionEvent, CardNameEntry,
     ChainEntry, DuelLogReader, LogDataCenter, LogDataSide, LogEntry,
-    TurnRecord, action_kind_name, is_field_zone, iter_action_events,
-    parse_card_names, parse_chains,
+    TurnRecord, action_kind_name, detect_layout, is_field_zone,
+    iter_action_events, parse_card_names, parse_chains,
     parse_center, parse_entries, parse_entry, parse_multi_headers,
-    parse_phases, parse_side, parse_turns, revealed_by, zone_name)
+    parse_phases, parse_side, parse_turns, revealed_by, score_layout,
+    zone_name)
 
 FIX = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                    'fixtures', 'duellog_snap')
@@ -922,6 +924,104 @@ class TestShowChain(unittest.TestCase):
     def test_short_blob_raises(self):
         with self.assertRaises(ValueError):
             parse_chains(self.blob[:11], 30)
+
+
+class TestShowActionLayoutV2(unittest.TestCase):
+    """2026-11 游戏大版本把 ShowAction 从 32 字节改成 40 字节的回归锁。
+
+    **事故**（2026-11-03 用户实报「每局游戏都显示未知卡组，都不能自动填」）：
+    采集端写死 `ENTRY_SIZE = 32`，而新版本每条是 40 字节 ——
+    于是 (a) 每局少读 20% 的字节，末尾记录被截掉；
+    (b) 更致命的是切出来的条目**全部错位**，卡 id 的低 16 位读成序号、
+    高 16 位读成区间码，`opp_revealed_ids` 里混进 `1 / 7 / 20 / 97` 这种
+    游戏里根本不存在的卡，反推对手卡组的命中率从 100% 掉到 15~30%，
+    全部卡在 `MIN_HITS` 阈值下 → 界面上每一局都是「未知卡组」。
+
+    **判据**（离线 9 局 404 条实测）：布局选对了，解析出的卡 id 应
+    **100% 落在游戏卡表里**；选错只有 38%。这条就是本测试的核心断言。
+    """
+
+    V2 = os.path.join(FIX, 'm_DataList_ShowAction_v2.bin')
+
+    @classmethod
+    def setUpClass(cls):
+        with open(cls.V2, 'rb') as f:
+            cls.raw = f.read()
+
+    def test_detect_layout_picks_v2(self):
+        """11 月的数据必须自检成 40 字节布局。"""
+        lay = detect_layout(self.raw)
+        self.assertEqual(lay[1], ENTRY_SIZE_V2, lay)
+        self.assertEqual(lay[2], OFF_DATAR_V2, lay)
+        self.assertEqual(lay[3], OFF_DATAC_V2, lay)
+
+    def test_detect_layout_keeps_v1_for_old_data(self):
+        """旧数据不能被新布局抢走 —— 否则历史对局全解错。"""
+        lay = detect_layout(_bin())
+        self.assertEqual(lay[1], ENTRY_SIZE, lay)
+
+    def test_v2_parses_into_sane_entries(self):
+        """40 字节布局下 side.datatype 恒 1、datac.datatype 恒 3（实测 99%+）。"""
+        entries = parse_entries(self.raw)
+        self.assertTrue(entries)
+        s_ok, s_n, c_ok, c_n = score_layout(self.raw, detect_layout(self.raw))
+        self.assertGreaterEqual(s_ok / s_n, 0.70)
+        self.assertGreaterEqual(c_ok / c_n, 0.95)
+        # 至少一半的条目带得出卡 id（空条目是正常的：只有一侧有数据）
+        with_ids = [e for e in entries if e.card_ids()]
+        self.assertGreaterEqual(len(with_ids), len(entries) // 2)
+
+    def test_v2_card_ids_are_real_cards(self):
+        """**核心断言**：解析出的卡 id 必须几乎全部落在游戏卡表里。
+
+        这是「反推对手卡组能不能用」的直接判据。
+        """
+        from core import card_names
+        entries = parse_entries(self.raw)
+        ids = [cid for e in entries for cid in e.card_ids()]
+        self.assertGreater(len(ids), 10)
+        known = [i for i in ids if card_names.is_known(i)]
+        ratio = len(known) / len(ids)
+        self.assertGreaterEqual(
+            ratio, 0.95,
+            '卡 id 合法率 %.1f%%（%d/%d）—— 布局选错了？'
+            % (100 * ratio, len(known), len(ids)))
+
+    def test_v2_recovers_far_more_ids_than_v1(self):
+        """**区分度断言**：选错布局不只是"少读"，是**丢掉一半事件**。
+
+        ⚠️ 光看「id 合法率」区分不出好坏 —— 32 字节边界上恰好也能蹲到
+        合法的 id（实测 v1 解出的 20 个 id 全是真卡）。真正的差别在
+        **覆盖率**：错位后一大半 side 的 `datatype` 不是 1/0，被
+        :meth:`LogDataSide.is_empty` 或 `card_ids()` 判掉 →
+        实测 v1 只剩 20 个 id，v2 有 40 个（差一倍）。而这直接决定
+        反推阈值 `MIN_HITS` 能不能过，也就是用户看到的「未知卡组」。
+        """
+        v1 = [lay for lay in LAYOUTS if lay[1] == ENTRY_SIZE][0]
+        ids_v1 = [cid for e in parse_entries(self.raw, layout=v1)
+                  for cid in e.card_ids()]
+        ids_v2 = [cid for e in parse_entries(self.raw) for cid in e.card_ids()]
+        self.assertGreaterEqual(
+            len(ids_v2), len(ids_v1) * 1.5,
+            'v2 解出 %d 个 id、v1 只有 %d 个 —— 区分度不足，'
+            '这条测试就锁不住布局回归了' % (len(ids_v2), len(ids_v1)))
+
+    def test_v2_does_not_emit_pseudo_ids(self):
+        """`type != 1` 的记录不是卡（实测是 `id=1, zone=0` 的占位），别当卡 id。"""
+        entries = parse_entries(self.raw)
+        ids = [cid for e in entries for cid in e.card_ids()]
+        # 游戏卡表的 id 从 3002 起；低于它的只可能是伪条目
+        self.assertFalse([i for i in ids if i < 3002], '出现伪卡 id')
+
+    def test_explicit_layout_overrides_detection(self):
+        """显式给布局时不走自检（老数据复盘/调试用）。"""
+        v1 = [l for l in LAYOUTS if l[1] == ENTRY_SIZE][0]
+        entries = parse_entries(self.raw, layout=v1)
+        self.assertEqual(len(entries), len(self.raw) // ENTRY_SIZE)
+
+    def test_parse_entry_accepts_layout(self):
+        e = parse_entry(self.raw, 0, [l for l in LAYOUTS if l[1] == ENTRY_SIZE_V2][0])
+        self.assertIsInstance(e, LogEntry)
 
 
 if __name__ == '__main__':

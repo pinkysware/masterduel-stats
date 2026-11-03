@@ -136,15 +136,55 @@ from .reader_base import TypeInfoReader
 LOCATE_TIME_BUDGET_SEC = 10.0
 
 #: 一条 ShowAction 载荷的字节数（离线校准，见模块 docstring）
+#:
+#: ⚠️ **这个值随游戏版本变** —— 2026-11 的大版本把它从 32 改成 40。
+#: 用错尺寸读出来的卡 id 全是垃圾（低 16 位变成序号、高 16 位变成区间码），
+#: 下游 `opp_revealed_ids` 因此混进一堆 `1 / 7 / 20 / 97` 这种不存在的卡，
+#: 反推对手卡组全线失效（实锤：2026-11-03 用户实报「每局都显示未知卡组」）。
+#: 现在的做法是 :func:`detect_layout` **按内容自检**选布局，不写死版本号。
 ENTRY_SIZE = 32
 
-#: datal / datar / datac 在条目内的偏移
+#: datal / datar / datac 在条目内的偏移（**旧布局**）
 OFF_DATAL = 0x00
 OFF_DATAR = 0x08
 OFF_DATAC = 0x10
 
 _SIDE = struct.Struct('<iBBBB')      # dataint + 4 个 u8 = 8 字节
 _CENTER = struct.Struct('<iiBBBB')   # dataint0 + dataint1 + 4 个 u8 = 12 字节
+
+
+# ---------------------------------------------------------------- 布局 v2
+#: 2026-11 起的 ShowAction 布局：**每个 side 从 8 字节长到 12 字节**
+#: （末尾多一个 u32，实测取值只有 0/1），于是整条 8+8+12+4 = 32 -> 40。
+#:
+#: 实测校准（9 局 404 条，`record_20261103_*`）：datal 侧 type==1 占 99.3%、
+#: datac 侧 type==3 占 99.5%，且解析出的卡 id **100% 落在游戏卡表里**
+#: （旧布局解出来只有 38%）。判据完全够用，不需要再猜。
+#:
+#: 字段语义（与旧布局同名同义，只是 datar/datac 的偏移变了）::
+#:
+#:     datal[0:12] = <i dataint><B boolbits><B zone><B player><B datatype=1><I 新增>
+#:     datar[12:24] = 同上
+#:     datac[24:36] = <iiBBBB>（与旧布局同一个结构）
+#:     pad[36:40]
+#:
+#: ⚠️ **前 8 字节的结构没变**（`<iBBBB`），所以 :func:`parse_side` 两条布局共用，
+#: 差别只在 `datar` / `datac` 的起始偏移。末尾多的那个 u32 实测只有 0/1，
+#: 语义未解 —— 别去猜它，`LogDataSide` 也不暴露它。
+ENTRY_SIZE_V2 = 40
+OFF_DATAR_V2 = 12
+OFF_DATAC_V2 = 24
+
+#: 布局候选：``(名字, 条目字节数, datar 偏移, datac 偏移)``
+LAYOUTS = (
+    ('v1', ENTRY_SIZE, OFF_DATAR, OFF_DATAC),
+    ('v2', ENTRY_SIZE_V2, OFF_DATAR_V2, OFF_DATAC_V2),
+)
+
+#: `datatype` 的期望值（旧布局 113/113 钉死）：datal/datar = 1、datac = 3。
+#: 布局探测就用它当自检 —— 尺寸选对了，这两个比例会接近 100%。
+SIDE_DATATYPE = 1
+CENTER_DATATYPE = 3
 
 # --- 区域/格位码（databyte0）-------------------------------------------
 # 13/14/15 是拿 handleAction 的 source/target 对出来的，硬证据；
@@ -287,8 +327,15 @@ class LogDataSide(NamedTuple):
         ⚠️ 只返回低 16 位 —— 高 16 位是**同一张卡**的另一套 id（见
         :attr:`alt_id`），算第二张会把对手的多算成一张（实测就多出了
         一张 S:P小夜骑士）。
+
+        ⚠️ **只认 `datatype == SIDE_DATATYPE(1)` 的条目**（2026-11 加）：
+        2026-11 布局里混进了 `type=2` 的记录（`id=1`、`zone=0`、player=0，
+        整条像玩家/占位信息），它不是卡。不过滤的话下游会多出 `#1` 这种
+        不存在的卡，把反推卡组的命中率拉低。实测 412 个 id 里只有 4 个是它。
         """
-        return (self.card_id,) if self.card_id else ()
+        if not self.card_id or self.datatype != SIDE_DATATYPE:
+            return ()
+        return (self.card_id,)
 
 
 class LogDataCenter(NamedTuple):
@@ -350,30 +397,81 @@ def parse_center(buf: bytes, off: int = 0) -> LogDataCenter:
     return LogDataCenter(*_CENTER.unpack_from(buf, off))
 
 
-def parse_entry(buf: bytes, off: int = 0) -> LogEntry:
-    """:data:`ENTRY_SIZE` 字节 -> :class:`LogEntry`。"""
-    if len(buf) - off < ENTRY_SIZE:
-        raise ValueError('需要 %d 字节，只有 %d' % (ENTRY_SIZE, len(buf) - off))
-    pad, = struct.unpack_from('<I', buf, off + 0x1C)
+def parse_entry(buf: bytes, off: int = 0, layout=None) -> LogEntry:
+    """:data:`ENTRY_SIZE` 字节 -> :class:`LogEntry`。
+
+    ``layout`` 给 :data:`LAYOUTS` 里的一项（``(名字, 尺寸, datar 偏移, datac 偏移)``）；
+    不给就按旧布局（32 字节），与历史行为一致。
+    """
+    name, size, off_r, off_c = layout or LAYOUTS[0]
+    if len(buf) - off < size:
+        raise ValueError('需要 %d 字节，只有 %d' % (size, len(buf) - off))
+    pad, = struct.unpack_from('<I', buf, off + size - 4)
     return LogEntry(
         datal=parse_side(buf, off + OFF_DATAL),
-        datar=parse_side(buf, off + OFF_DATAR),
-        datac=parse_center(buf, off + OFF_DATAC),
+        datar=parse_side(buf, off + off_r),
+        datac=parse_center(buf, off + off_c),
         padding=pad,
     )
 
 
-def parse_entries(buf: bytes, count: Optional[int] = None) -> List[LogEntry]:
+def score_layout(buf: bytes, layout) -> Tuple[int, int, int, int]:
+    """一组载荷字节在某个布局下的自检得分 -> ``(side_ok, side_n, center_ok, center_n)``。
+
+    判据 = `datatype` 是不是期望值（side 恒 1、datac 恒 3，113/113 钉死过）。
+    布局选错时这两列会掉到 30~40%（实测：11 月数据按 32 读只有 38%）。
+    """
+    _name, size, off_r, off_c = layout
+    side_ok = side_n = center_ok = center_n = 0
+    for i in range(len(buf) // size):
+        base = i * size
+        for off in (OFF_DATAL, off_r):
+            if buf[base + off + 7] == SIDE_DATATYPE:
+                side_ok += 1
+            side_n += 1
+        if buf[base + off_c + 11] == CENTER_DATATYPE:
+            center_ok += 1
+        center_n += 1
+    return side_ok, side_n, center_ok, center_n
+
+
+def detect_layout(buf: bytes):
+    """从载荷字节**自检**选出布局 -> :data:`LAYOUTS` 的一项。
+
+    为什么必须自检、不能写死：游戏 2026-11 把 ShowAction 从 32 改成 40 字节，
+    而**采集端读多少字节是按旧尺寸算的** —— 写死 32 的话，新版本每局都会
+    把卡 id 读成序号（用户实报「每局都显示未知卡组」，2026-11-03）。
+
+    判据：side 与 datac 的 `datatype` 命中率之和最高者胜；全 0 时退回旧布局
+    （空缓冲区 / 数据不足时不该乱猜）。
+    """
+    best = None
+    for lay in LAYOUTS:
+        s_ok, s_n, c_ok, c_n = score_layout(buf, lay)
+        if not s_n or not c_n:
+            continue
+        score = (s_ok / s_n) + (c_ok / c_n)
+        if best is None or score > best[0]:
+            best = (score, lay)
+    return best[1] if best else LAYOUTS[0]
+
+
+def parse_entries(buf: bytes, count: Optional[int] = None,
+                  layout=None) -> List[LogEntry]:
     """整块载荷数组 -> 按序的条目列表。
 
     ``count`` 不给就按缓冲区能整除的条数取，余数丢弃 ——
     抓快照时经常读不满整个数组。
+    ``layout`` 不给就用 :func:`detect_layout` 自检（历史数据/新版本都不用手工指定）。
     """
+    if layout is None:
+        layout = detect_layout(buf)
+    size = layout[1]
     if count is None:
-        count = len(buf) // ENTRY_SIZE
+        count = len(buf) // size
     if count < 0:
         raise ValueError('count 不能为负：%r' % count)
-    return [parse_entry(buf, i * ENTRY_SIZE) for i in range(count)]
+    return [parse_entry(buf, i * size, layout) for i in range(count)]
 
 
 def iter_action_events(entries) -> Iterator[ActionEvent]:
@@ -686,11 +784,26 @@ class DuelLogReader(TypeInfoReader):
             return b''
 
     def read_action_bytes(self, limit: Optional[int] = None) -> bytes:
-        """ShowAction 载荷数组的原始字节（不在对局里返回空串）。"""
-        return self.read_payload_bytes('ShowAction', ENTRY_SIZE, limit)
+        """ShowAction 载荷数组的原始字节（不在对局里返回空串）。
+
+        ⚠️ **元素尺寸不能写死**（2026-11 事故）：游戏把它从 32 改成 40 之后，
+        按 32 读只会拿到 80% 的字节，末尾记录被截掉；更糟的是切出来的「条目」
+        全是错位的（卡 id 读成序号 → 下游反推对手卡组全废）。
+
+        做法：先按**最小候选尺寸**读一份探一探，用 :func:`detect_layout`
+        自检；若自检认为是更大的布局，再按那个尺寸读满。多读一次很便宜
+        （ShowAction 数组通常几十 KB），比读错格式造成的静默数据损坏划算得多。
+        """
+        raw = self.read_payload_bytes('ShowAction', ENTRY_SIZE, limit)
+        if not raw:
+            return b''
+        need = detect_layout(raw)[1]
+        if need > ENTRY_SIZE:
+            raw = self.read_payload_bytes('ShowAction', need, limit) or raw
+        return raw
 
     def read_actions(self, limit: Optional[int] = None) -> List[LogEntry]:
-        """ShowAction 条目（按序）。"""
+        """ShowAction 条目（按序；布局由内容自检决定）。"""
         raw = self.read_action_bytes(limit)
         return parse_entries(raw) if raw else []
 

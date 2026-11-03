@@ -30,6 +30,11 @@ from core.memread.duel_log import (CARD_NAME_SIZE, CHAIN_SIZE, ENTRY_SIZE,
 from core.memread.il2cpp import list_fields
 from core.memread.il2cpp_obj import MIN_ADDR, read_string
 
+#: ShowAction 元素尺寸的**最大候选值** —— 抓取时按它读满，解析侧
+#: :func:`core.memread.duel_log.detect_layout` 再自检出真实尺寸（v1=32 / v2=40）。
+#: 写死的风险见 `read_state` 里那段注释（2026-11 事故）。
+SHOW_ACTION_MAX_STRIDE = 40
+
 #: IL2CPP 数组：对象头 0x10 + bounds 8 + length 8 = 数据从 0x20 起
 ARRAY_DATA = 0x20
 #: m_LogBaseItemList 的元素尺寸（+0 label 字符串指针 +8 dataindex）
@@ -243,6 +248,13 @@ def read_state(proc, mirror, obj, fl=None):
             continue
         stride = KNOWN_SIZES.get(lb)
         if stride:
+            #: ⚠️ **ShowAction 的元素尺寸随游戏版本变**（2026-11 从 32 改到 40）。
+            #: 按旧尺寸读只会拿到 80% 的字节：末尾记录被截掉，而且切出来的
+            #: 条目全错位 —— 卡 id 变成序号，下游「反推对手卡组」全线失效
+            #: （2026-11-03 用户实报「每局都显示未知卡组」）。
+            #: 只有这一项要多读；别的数组尺寸没变，按原尺寸读。
+            if lb == 'ShowAction':
+                stride = max(stride, SHOW_ACTION_MAX_STRIDE)
             read_n = psize * stride
         else:
             read_n = (min(array_capacity(proc, pitems), CAP_READ_LIMIT)
@@ -251,7 +263,14 @@ def read_state(proc, mirror, obj, fl=None):
             payload[lb] = {'count': psize}
             continue
         praw = proc.read(pitems + ARRAY_DATA, read_n)
-        payload[lb] = {'count': psize, 'stride': stride,
+        #: ShowAction 的 stride **按内容自检**写进 manifest（32 或 40）——
+        #: 记成读多少字节会把「多读的余量」误当成真实尺寸，
+        #: 而 manifest 是给下游 `duel_record` 解析用的契约。
+        shown_stride = KNOWN_SIZES.get(lb)
+        if lb == 'ShowAction' and praw:
+            from core.memread.duel_log import detect_layout
+            shown_stride = detect_layout(praw)[1]
+        payload[lb] = {'count': psize, 'stride': shown_stride,
                        'bin': 'm_DataList_%s.bin' % lb,
                        'bytes': len(praw), 'raw': praw}
     subs = []

@@ -156,6 +156,21 @@ def state_of(manifest):
     return 'final', 'legacy'
 
 
+#: 解码器版本 —— 进 :func:`fingerprint`，解析逻辑一变就让所有 record 重解。
+#:
+#: 为什么需要（2026-11 事故）：``duel.json`` 是**产物缓存**，指纹只看层 0 的
+#: 文件字节 + 卡表。ShowAction 布局从 32 改到 40 时，**bin 文件一个字节没动**
+#: —— 指纹不变 → ``write_duel_json`` 走 skipped/updated 捷径 → 旧库里那份
+#: `revealed: {p0: [], p1: []}` 的空 summary 一直留着，反推对手卡组永远没输入。
+#: 调这个号 = 强制全部重解。
+#:
+#: 变更史：1 = 初版；**2 = ShowAction 支持 32/40 双布局自检**（2026-11）。
+DECODER_VERSION = 2
+
+#: 指纹里的**合成条目**名（不是真文件）：解析器版本。
+DECODER_KEY = '__decoder__'
+
+
 def fingerprint(record_dir, card_names_file=None):
     """层 0 全部文件的 {名字: {size, mtime, md5}} + 一条**合成条目** `__card_names__`。
 
@@ -163,6 +178,10 @@ def fingerprint(record_dir, card_names_file=None):
     —— **卡表必须进指纹**：卡表一变（新卡收录 / `--update` 刷新）就要让
     `write_duel_json` 走「整份重写」分支，`summary.unknown_card_ids` 才会刷新
     （M4 审查 P1-1）。卡表没变时指纹不变，幂等捷径照走（不回归）。
+
+    ★ 还有一条合成条目 `__decoder__`（:data:`DECODER_VERSION`）：**解析逻辑变了
+    也必须重解**。层 0 文件没动 ≠ 解析结果没变 —— 2026-11 的 ShowAction 布局
+    变更就是这种情况（详见 :data:`DECODER_VERSION` 的注释）。
     """
     out = {}
     for name in sorted(os.listdir(record_dir)):
@@ -182,6 +201,7 @@ def fingerprint(record_dir, card_names_file=None):
     else:
         out[CARD_NAMES_KEY] = {'size': st.st_size, 'mtime': round(st.st_mtime, 3),
                                'md5': _md5(path)}
+    out[DECODER_KEY] = {'version': DECODER_VERSION}
     return out
 
 
@@ -808,7 +828,15 @@ def _summary(events, payloads, bin_for):
     if info.get('count'):
         buf = bin_for('ShowAction')
         try:
-            entries = _dl.parse_entries(buf, info['count'])
+            #: ⚠️ **不要把 `info['count']` 当条数传进去**（2026-11 布局变更事故）：
+            #: 那个 count 是**采集端落盘那一刻**按当时的元素尺寸算出来的，
+            #: 而 ShowAction 的尺寸随游戏版本变（32 -> 40）。旧库里存的是按 32
+            #: 数的条数，比真实的 40 字节条数多 25% —— 拿它去切会越界，
+            #: `parse_entries` 直接抛 ValueError 被这里 catch 成「没有动作流」，
+            #: 于是 `opp_revealed_ids` 整个变空（重导时实测 8 局全变成 0 张）。
+            #: 条数让 `parse_entries` 按**缓冲区字节数 ÷ 实测尺寸**自己算，
+            #: 那个值一定和真实布局自洽。
+            entries = _dl.parse_entries(buf)
         except (ValueError, struct.error):
             entries = []
     revealed = {
